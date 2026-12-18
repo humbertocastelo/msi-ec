@@ -40,9 +40,8 @@
 #include <linux/rtc.h>
 #include <linux/string_choices.h>
 
-static DEFINE_MUTEX(ec_set_by_mask_mutex);
-static DEFINE_MUTEX(ec_unset_by_mask_mutex);
-static DEFINE_MUTEX(ec_set_bit_mutex);
+// serializes all read-modify-write accesses to EC memory
+static DEFINE_MUTEX(ec_rmw_mutex);
 
 #define SM_ECO_NAME		"eco"
 #define SM_COMFORT_NAME		"comfort"
@@ -1699,7 +1698,7 @@ static int ec_set_by_mask(u8 addr, u8 mask)
 	int result;
 	u8 stored;
 
-	mutex_lock(&ec_set_by_mask_mutex);
+	mutex_lock(&ec_rmw_mutex);
 	result = ec_read(addr, &stored);
 	if (result < 0)
 		goto unlock;
@@ -1708,7 +1707,7 @@ static int ec_set_by_mask(u8 addr, u8 mask)
 	result = ec_write(addr, stored);
 
 unlock:
-	mutex_unlock(&ec_set_by_mask_mutex);
+	mutex_unlock(&ec_rmw_mutex);
 	return result;
 }
 
@@ -1717,7 +1716,7 @@ static int ec_unset_by_mask(u8 addr, u8 mask)
 	int result;
 	u8 stored;
 
-	mutex_lock(&ec_unset_by_mask_mutex);
+	mutex_lock(&ec_rmw_mutex);
 	result = ec_read(addr, &stored);
 	if (result < 0)
 		goto unlock;
@@ -1726,7 +1725,7 @@ static int ec_unset_by_mask(u8 addr, u8 mask)
 	result = ec_write(addr, stored);
 
 unlock:
-	mutex_unlock(&ec_unset_by_mask_mutex);
+	mutex_unlock(&ec_rmw_mutex);
 	return result;
 }
 
@@ -1749,7 +1748,7 @@ static int ec_set_bit(u8 addr, u8 bit, bool value)
 	int result;
 	u8 stored;
 
-	mutex_lock(&ec_set_bit_mutex);
+	mutex_lock(&ec_rmw_mutex);
 	result = ec_read(addr, &stored);
 	if (result < 0)
 		goto unlock;
@@ -1762,7 +1761,7 @@ static int ec_set_bit(u8 addr, u8 bit, bool value)
 	result = ec_write(addr, stored);
 
 unlock:
-	mutex_unlock(&ec_set_bit_mutex);
+	mutex_unlock(&ec_rmw_mutex);
 	return result;
 }
 
@@ -2660,10 +2659,14 @@ static int kbd_bl_sysfs_set(struct led_classdev *led_cdev,
 
 	u8 wdata;
 	if (brightness < 0 || brightness > 3)
-		return -1;
+		return -EINVAL;
 	wdata = conf.kbd_bl.state_base_value | brightness;
 	return ec_write(conf.kbd_bl.bl_state_address, wdata);
 }
+
+static bool micmute_led_registered;
+static bool mute_led_registered;
+static bool kbd_bl_led_registered;
 
 static struct led_classdev micmute_led_cdev = {
 	.name = "platform::micmute",
@@ -2837,8 +2840,8 @@ static int __init load_configuration(void)
 
 	// Truncating the version to remove update number part. EG: 15M3EMS1.113 -> 15M3EMS1.1
 	char ver_truncated[MSI_EC_FW_VERSION_LENGTH - 1];
-	memcpy(ver_truncated, ver, MSI_EC_FW_VERSION_LENGTH - 2);
-	ver_truncated[MSI_EC_FW_VERSION_LENGTH - 2] = '\0';
+	// strscpy() stops at the end of shorter strings (e.g. a short "firmware=" parameter)
+	strscpy(ver_truncated, ver, sizeof(ver_truncated));
 
 	bool banned = false;
 	if (match_string(BANNED_FW, -1, ver) == -EINVAL) {
@@ -2894,25 +2897,32 @@ static int __init msi_ec_init(void)
 	if (conf.charge_control_address != MSI_EC_ADDR_UNSUPP) {
 		result = ec_check_bit(conf.charge_control_address, 7,
 				      &charge_control_supported);
-		if (result < 0)
+		if (result < 0) {
+			// undo platform_create_bundle() so nothing stays registered
+			platform_device_unregister(msi_platform_device);
+			platform_driver_unregister(&msi_platform_driver);
 			return result;
+		}
 	}
 
 	if (charge_control_supported)
 		battery_hook_register(&battery_hook);
 
-	// register LED classdevs
+	// register LED classdevs; remember which ones succeeded
 	if (conf.leds.micmute_led_address != MSI_EC_ADDR_UNSUPP)
-		led_classdev_register(&msi_platform_device->dev,
-				      &micmute_led_cdev);
+		micmute_led_registered =
+			led_classdev_register(&msi_platform_device->dev,
+					      &micmute_led_cdev) == 0;
 
 	if (conf.leds.mute_led_address != MSI_EC_ADDR_UNSUPP)
-		led_classdev_register(&msi_platform_device->dev,
-				      &mute_led_cdev);
+		mute_led_registered =
+			led_classdev_register(&msi_platform_device->dev,
+					      &mute_led_cdev) == 0;
 
 	if (conf.kbd_bl.bl_state_address != MSI_EC_ADDR_UNSUPP)
-		led_classdev_register(&msi_platform_device->dev,
-				      &msiacpi_led_kbdlight);
+		kbd_bl_led_registered =
+			led_classdev_register(&msi_platform_device->dev,
+					      &msiacpi_led_kbdlight) == 0;
 
 	return 0;
 }
@@ -2920,14 +2930,14 @@ static int __init msi_ec_init(void)
 static void __exit msi_ec_exit(void)
 {
 	if (conf_loaded) {
-		// unregister LED classdevs
-		if (conf.leds.micmute_led_address != MSI_EC_ADDR_UNSUPP)
+		// unregister only the LED classdevs that were registered
+		if (micmute_led_registered)
 			led_classdev_unregister(&micmute_led_cdev);
 
-		if (conf.leds.mute_led_address != MSI_EC_ADDR_UNSUPP)
+		if (mute_led_registered)
 			led_classdev_unregister(&mute_led_cdev);
 
-		if (conf.kbd_bl.bl_state_address != MSI_EC_ADDR_UNSUPP)
+		if (kbd_bl_led_registered)
 			led_classdev_unregister(&msiacpi_led_kbdlight);
 
 		if (charge_control_supported)
